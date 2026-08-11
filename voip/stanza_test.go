@@ -119,8 +119,9 @@ func TestAcceptAndPreacceptShape(t *testing.T) {
 	accept := buildAccept(&acceptParams{
 		CallID: "CID", To: peer, CallCreator: creator,
 		AudioRates: []string{"16000"}, RelayTe: make([]byte, 6), Capability: capabilityOffer,
+		Metadata: waBinary.Attrs{"peer_abtest_bucket_id_list": "7,9"},
 	})
-	if got := stanzaChildTags(t, accept); !stanzaEqTags(got, []string{"audio", "te", "net", "encopt", "capability"}) {
+	if got := stanzaChildTags(t, accept); !stanzaEqTags(got, []string{"audio", "te", "net", "encopt", "metadata", "capability"}) {
 		t.Errorf("accept tags = %v", got)
 	}
 	pre := buildPreaccept("CID", peer, creator, "abcd1234", []string{"8000", "16000"}, false)
@@ -129,6 +130,46 @@ func TestAcceptAndPreacceptShape(t *testing.T) {
 	}
 	if id, _ := stanzaAttrString(pre, "id"); id != "abcd1234" {
 		t.Errorf("preaccept id = %q, want abcd1234", id)
+	}
+}
+
+func TestCapturedAudioCapabilityVectors(t *testing.T) {
+	wantOffer := []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x53}
+	wantPreaccept := []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x53}
+	if !bytes.Equal(capabilityOffer, wantOffer) {
+		t.Fatalf("offer capability = %x, want captured %x", capabilityOffer, wantOffer)
+	}
+	if !bytes.Equal(capabilityPreaccept, wantPreaccept) {
+		t.Fatalf("preaccept capability = %x, want captured companion %x", capabilityPreaccept, wantPreaccept)
+	}
+}
+
+func TestOfferReceiptMatchesIncomingOffer(t *testing.T) {
+	peer, creator := stanzaPeerJID(), stanzaCreatorJID()
+	receipt := buildOfferReceipt("STANZA-ID", "CALL-ID", peer, creator)
+	if receipt.Tag != "receipt" {
+		t.Fatalf("tag = %q, want receipt", receipt.Tag)
+	}
+	ag := receipt.AttrGetter()
+	if got := ag.String("id"); got != "STANZA-ID" {
+		t.Errorf("id = %q, want STANZA-ID", got)
+	}
+	if got := ag.JID("to"); got != peer {
+		t.Errorf("to = %s, want %s", got, peer)
+	}
+	if _, ok := receipt.Attrs["from"]; ok {
+		t.Errorf("from must be omitted to match captured companion receipt")
+	}
+	kids := receipt.GetChildren()
+	if len(kids) != 1 || kids[0].Tag != "offer" {
+		t.Fatalf("children = %+v, want one offer", kids)
+	}
+	offer := kids[0].AttrGetter()
+	if got := offer.String("call-id"); got != "CALL-ID" {
+		t.Errorf("call-id = %q, want CALL-ID", got)
+	}
+	if got := offer.JID("call-creator"); got != creator {
+		t.Errorf("call-creator = %s, want %s", got, creator)
 	}
 }
 
@@ -156,6 +197,26 @@ func TestTransportNetProtocolRule(t *testing.T) {
 	net9, _ := stanzaGetChild(t, stanzaContentNodes(t, t9)[0], "net")
 	if _, has := net9.Attrs["protocol"]; has {
 		t.Error("type 9 net must not carry a protocol attr")
+	}
+}
+
+func TestBuildTransportReplyType9(t *testing.T) {
+	peer, creator := stanzaPeerJID(), stanzaCreatorJID()
+	reply := BuildTransportReply("CID", peer, creator, "3")
+	action := reply.GetChildren()[0]
+	ag := action.AttrGetter()
+	if got := ag.String("transport-message-type"); got != "9" {
+		t.Errorf("transport-message-type = %q, want 9", got)
+	}
+	if got := ag.String("p2p-cand-round"); got != "3" {
+		t.Errorf("p2p-cand-round = %q, want 3", got)
+	}
+	net := action.GetChildren()[0]
+	if net.Tag != "net" {
+		t.Fatalf("child tag = %q, want net", net.Tag)
+	}
+	if _, ok := net.Attrs["protocol"]; ok {
+		t.Error("type-9 transport reply unexpectedly has net protocol")
 	}
 }
 
@@ -207,7 +268,7 @@ func TestTerminateWithTargets(t *testing.T) {
 	}
 }
 
-func TestBuildEagerPreacceptCarriesCapabilityOffer(t *testing.T) {
+func TestBuildEagerPreacceptCarriesPreacceptCapability(t *testing.T) {
 	peer, creator := stanzaPeerJID(), stanzaCreatorJID()
 	pre := buildEagerPreaccept("CID", peer, creator, "requestid1", false)
 
@@ -240,8 +301,16 @@ func TestBuildEagerPreacceptCarriesCapabilityOffer(t *testing.T) {
 	if !ok {
 		t.Fatalf("capability content is not []byte: %T", cap.Content)
 	}
-	if !bytes.Equal(got, capabilityOffer) {
-		t.Errorf("capability content = %x, want capabilityOffer %x (not capabilityPreaccept %x)", got, capabilityOffer, capabilityPreaccept)
+	want := []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x53}
+	if !bytes.Equal(got, want) {
+		t.Errorf("capability content = %x, want %x", got, want)
+	}
+}
+
+func TestAudioOfferAndAcceptCapabilityBytes(t *testing.T) {
+	want := []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x53}
+	if !bytes.Equal(capabilityOffer, want) {
+		t.Fatalf("offer/accept capability = %x, want %x", capabilityOffer, want)
 	}
 }
 

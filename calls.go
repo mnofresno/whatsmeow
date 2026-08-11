@@ -27,8 +27,10 @@ type callState struct {
 	outgoing         bool
 	callKey          []byte
 	relay            *types.RelayEndpoint
+	relayCandidates  []types.RelayEndpoint
 	codec            types.CallCodec
 	acceptPending    bool
+	acceptTimer      *time.Timer
 	mediaReadySent   bool
 	localVideo       bool
 	remoteVideo      bool
@@ -54,6 +56,9 @@ func (cli *Client) putCall(callID string, cs *callState) {
 func (cli *Client) dropCall(callID string) {
 	cli.callsLock.Lock()
 	defer cli.callsLock.Unlock()
+	if cs := cli.calls[callID]; cs != nil && cs.acceptTimer != nil {
+		cs.acceptTimer.Stop()
+	}
 	delete(cli.calls, callID)
 }
 
@@ -167,16 +172,66 @@ func (cli *Client) OfferCall(ctx context.Context, target types.JID, options ...C
 	return callID, nil
 }
 
-// AcceptCall arms the deferred accept for an inbound call.
+const callAcceptFallbackDelay = 1500 * time.Millisecond
+
+// AcceptCall sends the captured linked-companion answer sequence immediately.
+// The peer's mute_v2 is a response to that sequence, not its trigger.
 func (cli *Client) AcceptCall(ctx context.Context, callID string) error {
 	cli.callsLock.Lock()
-	defer cli.callsLock.Unlock()
 	cs := cli.calls[callID]
 	if cs == nil {
+		cli.callsLock.Unlock()
 		return fmt.Errorf("whatsmeow: unknown call %s", callID)
 	}
 	cs.acceptPending = true
+	cli.callsLock.Unlock()
+	cli.sendPendingCallAccept(ctx, callID, "answer")
 	return nil
+}
+
+func (cli *Client) sendPendingCallAccept(ctx context.Context, callID, trigger string) {
+	cli.callsLock.Lock()
+	cs := cli.calls[callID]
+	if cs == nil || !cs.acceptPending {
+		cli.callsLock.Unlock()
+		return
+	}
+	cs.acceptPending = false
+	if cs.acceptTimer != nil {
+		cs.acceptTimer.Stop()
+		cs.acceptTimer = nil
+	}
+	to, creator := cs.to, cs.creator
+	video := cs.localVideo || cs.remoteVideo
+	cli.callsLock.Unlock()
+
+	// Captured companion sequence: announce our local unmuted state immediately
+	// before the final accept. Without this, Android stops sending RTP after its
+	// initial DTX frames even though relay setup succeeded.
+	mute := voip.BuildMute(callID, to, creator, "0")
+	mute.Attrs["id"] = cli.generateRequestID()
+	if err := cli.sendNode(ctx, mute); err != nil {
+		cli.Log.Warnf("Failed to send local call mute state, call_id: %s, trigger: %s: %v", callID, trigger, err)
+	} else {
+		cli.Log.Infof("Sent local call mute state, call_id: %s, trigger: %s, to: %s", callID, trigger, to)
+	}
+
+	accept := cli.buildCallAccept(callID, to, creator, video)
+	if err := cli.sendNode(ctx, accept); err != nil {
+		cli.Log.Warnf("Failed to send call accept, call_id: %s, trigger: %s: %v", callID, trigger, err)
+		return
+	}
+	cli.Log.Infof("Sent call accept, call_id: %s, trigger: %s", callID, trigger)
+}
+
+func (cli *Client) buildCallAccept(callID string, to, creator types.JID, video bool) waBinary.Node {
+	accept := voip.BuildAccept(&voip.AcceptParams{
+		CallID: callID, To: to, CallCreator: creator,
+		AudioRates: []string{"16000"},
+		Video:      video,
+	})
+	accept.Attrs["id"] = cli.generateRequestID()
+	return accept
 }
 
 // HangupCall ends callID (either call direction).

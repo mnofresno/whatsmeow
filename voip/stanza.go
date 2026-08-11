@@ -15,11 +15,14 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
-var capabilityOffer = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x13}
+// Captured from WhatsApp Web 2.3000.1044929606. These blobs are role-sensitive:
+// a linked companion answering a call advertises a different capability byte
+// than the primary device or the caller's offer.
+var capabilityOffer = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x53}
 
-var capabilityVideoOffer = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xfa, 0x13}
+var capabilityVideoOffer = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xfa, 0x53}
 
-var capabilityPreaccept = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x07}
+var capabilityPreaccept = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x53}
 
 func encodeLatency(rttMs uint32) string {
 	return strconv.FormatUint(uint64(0x02000000+rttMs), 10)
@@ -109,11 +112,11 @@ func buildAccept(p *acceptParams) waBinary.Node {
 	}
 	children = append(children, waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "2"}})
 	children = append(children, waBinary.Node{Tag: "encopt", Attrs: waBinary.Attrs{"keygen": "2"}})
-	if p.Capability != nil {
-		children = append(children, waBinary.Node{Tag: "capability", Attrs: waBinary.Attrs{"ver": "1"}, Content: p.Capability})
-	}
 	if p.Metadata != nil {
 		children = append(children, waBinary.Node{Tag: "metadata", Attrs: p.Metadata})
+	}
+	if p.Capability != nil {
+		children = append(children, waBinary.Node{Tag: "capability", Attrs: waBinary.Attrs{"ver": "1"}, Content: p.Capability})
 	}
 	if p.Rte != nil {
 		children = append(children, waBinary.Node{Tag: "rte", Content: p.Rte})
@@ -126,6 +129,21 @@ func buildAccept(p *acceptParams) waBinary.Node {
 
 func audioOpus(rate string) waBinary.Node {
 	return waBinary.Node{Tag: "audio", Attrs: waBinary.Attrs{"enc": "opus", "rate": rate}}
+}
+
+func buildOfferReceipt(stanzaID, callID string, to, creator types.JID) waBinary.Node {
+	attrs := waBinary.Attrs{"to": to, "id": stanzaID}
+	return waBinary.Node{
+		Tag:   "receipt",
+		Attrs: attrs,
+		Content: []waBinary.Node{{
+			Tag: "offer",
+			Attrs: waBinary.Attrs{
+				"call-id":      callID,
+				"call-creator": creator,
+			},
+		}},
+	}
 }
 
 func buildPreaccept(callID string, to, callCreator types.JID, wrapperID string, audioRates []string, video bool) waBinary.Node {
@@ -146,17 +164,7 @@ func buildPreaccept(callID string, to, callCreator types.JID, wrapperID string, 
 }
 
 func buildEagerPreaccept(callID string, to, callCreator types.JID, requestID string, video bool) waBinary.Node {
-	node := buildPreaccept(callID, to, callCreator, requestID, []string{"16000"}, video)
-	actions := node.GetChildren()
-	children := actions[0].GetChildren()
-	for i := range children {
-		if children[i].Tag == "capability" {
-			children[i].Content = capabilityOffer
-		}
-	}
-	actions[0].Content = children
-	node.Content = actions
-	return node
+	return buildPreaccept(callID, to, callCreator, requestID, []string{"16000"}, video)
 }
 
 type transportParams struct {
@@ -306,6 +314,12 @@ func BuildEagerPreaccept(callID string, to, creator types.JID, requestID string,
 	return buildEagerPreaccept(callID, to, creator, requestID, video)
 }
 
+// BuildOfferReceipt acknowledges an incoming call offer in addition to the
+// generic call ack.
+func BuildOfferReceipt(stanzaID, callID string, to, creator types.JID) waBinary.Node {
+	return buildOfferReceipt(stanzaID, callID, to, creator)
+}
+
 // BuildRelayLatency builds a relay latency response stanza.
 func BuildRelayLatency(p *RelayLatencyParams) waBinary.Node {
 	return buildRelayLatency(p)
@@ -319,4 +333,21 @@ func BuildTerminate(p *TerminateParams) waBinary.Node {
 // BuildMute builds a local mute state stanza.
 func BuildMute(callID string, to, creator types.JID, state string) waBinary.Node {
 	return buildMuteV2(callID, to, creator, state)
+}
+
+// BuildTransportReply builds the type-9 reply required for a peer ICE
+// transport (type 3). Type-9 transport nodes intentionally omit net protocol.
+func BuildTransportReply(callID string, to, creator types.JID, round string) waBinary.Node {
+	type9 := "9"
+	var candidateRound *string
+	if round != "" {
+		candidateRound = &round
+	}
+	return buildTransport(&transportParams{
+		CallID:               callID,
+		To:                   to,
+		CallCreator:          creator,
+		P2PCandRound:         candidateRound,
+		TransportMessageType: &type9,
+	})
 }

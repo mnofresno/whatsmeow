@@ -44,6 +44,10 @@ func (cli *Client) handleCallEvent(ctx context.Context, node *waBinary.Node) {
 	}
 	switch child.Tag {
 	case "offer":
+		receipt := voip.BuildOfferReceipt(ag.String("id"), basicMeta.CallID, basicMeta.From, basicMeta.CallCreator)
+		if err := cli.sendNode(ctx, receipt); err != nil {
+			cli.Log.Warnf("Failed to send call offer receipt, call_id: %s: %v", basicMeta.CallID, err)
+		}
 		cli.onCallOffer(ctx, &child, basicMeta, types.CallRemoteMeta{
 			RemotePlatform: ag.String("platform"),
 			RemoteVersion:  ag.String("version"),
@@ -76,6 +80,13 @@ func (cli *Client) handleCallEvent(ctx context.Context, node *waBinary.Node) {
 			Data: &child,
 		})
 	case "transport":
+		cli.Log.Infof(
+			"Received call transport, call_id: %s, type: %s, round: %s, from: %s",
+			basicMeta.CallID,
+			cag.OptionalString("transport-message-type"),
+			cag.OptionalString("p2p-cand-round"),
+			basicMeta.From,
+		)
 		cli.dispatchEvent(&events.CallTransport{
 			BasicCallMeta: basicMeta,
 			CallRemoteMeta: types.CallRemoteMeta{
@@ -86,6 +97,18 @@ func (cli *Client) handleCallEvent(ctx context.Context, node *waBinary.Node) {
 		})
 		if cs := cli.getCall(basicMeta.CallID); cs != nil {
 			cli.captureCallRelay(cs, &child)
+		}
+		if cag.OptionalString("transport-message-type") == "3" {
+			reply := voip.BuildTransportReply(
+				basicMeta.CallID,
+				basicMeta.From,
+				basicMeta.CallCreator,
+				cag.OptionalString("p2p-cand-round"),
+			)
+			reply.Attrs["id"] = cli.generateRequestID()
+			if err := cli.sendNode(ctx, reply); err != nil {
+				cli.Log.Warnf("Failed to send call transport reply, call_id: %s: %v", basicMeta.CallID, err)
+			}
 		}
 	case "terminate":
 		cli.onCallTerminate(&child, basicMeta, cag.String("reason"))
@@ -116,6 +139,11 @@ func (cli *Client) onCallOffer(ctx context.Context, child *waBinary.Node, meta t
 }
 
 func (cli *Client) acceptInboundOffer(ctx context.Context, child *waBinary.Node, meta types.BasicCallMeta, remote types.CallRemoteMeta, callKey []byte) *callState {
+	// Incoming offers identify the originating device, but companion call-control
+	// responses are addressed to the bare LID. This matches WhatsApp Web's captured
+	// preaccept/mute/accept stanzas and avoids pinning the answer to an AD JID.
+	responseTo := meta.From.ToNonAD()
+	responseCreator := meta.CallCreator.ToNonAD()
 	peer := meta.CallCreator
 	if peer.IsEmpty() {
 		peer = meta.From
@@ -133,8 +161,8 @@ func (cli *Client) acceptInboundOffer(ctx context.Context, child *waBinary.Node,
 			meta:        meta,
 			selfLID:     cli.getOwnLID(),
 			peerLID:     peer,
-			to:          meta.From,
-			creator:     meta.CallCreator,
+			to:          responseTo,
+			creator:     responseCreator,
 			callKey:     callKey,
 			relay:       relay,
 			localVideo:  isVideo,
@@ -154,7 +182,7 @@ func (cli *Client) acceptInboundOffer(ctx context.Context, child *waBinary.Node,
 	}
 	cli.applyVoipSettingsCodec(cs, child, meta.CallID)
 
-	pre := voip.BuildEagerPreaccept(meta.CallID, meta.From, meta.CallCreator, cli.generateRequestID(), isVideo)
+	pre := voip.BuildEagerPreaccept(meta.CallID, responseTo, responseCreator, cli.generateRequestID(), isVideo)
 	if err := cli.sendNode(ctx, pre); err != nil {
 		cli.Log.Warnf("Failed to send call preaccept, call_id: %s: %v", meta.CallID, err)
 	}
@@ -231,31 +259,14 @@ func (cli *Client) onCallReject(child *waBinary.Node, meta types.BasicCallMeta) 
 }
 
 func (cli *Client) onCallMuteV2(ctx context.Context, meta types.BasicCallMeta, mv *waBinary.AttrUtility) {
+	cli.Log.Infof(
+		"Received call mute state, call_id: %s, muted: %t, from: %s",
+		meta.CallID,
+		mv.String("mute-state") == "1",
+		meta.From,
+	)
 	cli.dispatchEvent(&events.CallMute{BasicCallMeta: meta, Muted: mv.String("mute-state") == "1"})
-
-	cs := cli.getCall(meta.CallID)
-	if cs == nil {
-		return
-	}
-	cli.callsLock.Lock()
-	pending := cs.acceptPending
-	cs.acceptPending = false
-	video := cs.localVideo || cs.remoteVideo
-	cli.callsLock.Unlock()
-	if !pending {
-		return
-	}
-
-	accept := voip.BuildAccept(&voip.AcceptParams{
-		CallID: meta.CallID, To: meta.From, CallCreator: meta.CallCreator,
-		AudioRates: []string{"16000"},
-		Metadata:   waBinary.Attrs{"peer_abtest_bucket_id_list": "125208,94276"},
-		Video:      video,
-	})
-	accept.Attrs["id"] = cli.generateRequestID()
-	if err := cli.sendNode(ctx, accept); err != nil {
-		cli.Log.Warnf("Failed to send call accept, call_id: %s: %v", meta.CallID, err)
-	}
+	cli.sendPendingCallAccept(ctx, meta.CallID, "mute_v2")
 }
 
 func (cli *Client) captureCallRelay(cs *callState, node *waBinary.Node) {
@@ -264,12 +275,14 @@ func (cli *Client) captureCallRelay(cs *callState, node *waBinary.Node) {
 		direction = types.CallDirectionOutgoing
 	}
 	ep := voip.ParseRelay(node, direction)
-	if ep == nil {
+	candidates := voip.ParseRelayCandidates(node)
+	if ep == nil && len(candidates) == 0 {
 		return
 	}
 	peer := voip.ParseRelayPeer(node)
 	cli.callsLock.Lock()
 	cs.relay = ep
+	cs.relayCandidates = append(cs.relayCandidates[:0], candidates...)
 	if !peer.IsEmpty() {
 		cs.peerLID = preferQualifiedCallPeer(cs.peerLID, peer)
 	}
@@ -284,7 +297,7 @@ func (cli *Client) maybeEmitMediaReady(cs *callState) {
 		return
 	}
 	cs.mediaReadySent = true
-	meta, self, peer, callKey, relay, codec := cs.meta, cs.selfLID, cs.peerLID, cs.callKey, *cs.relay, cs.codec
+	meta, self, peer, callKey, relay, candidates, codec := cs.meta, cs.selfLID, cs.peerLID, cs.callKey, *cs.relay, append([]types.RelayEndpoint(nil), cs.relayCandidates...), cs.codec
 	direction := types.CallDirectionIncoming
 	if cs.outgoing {
 		direction = types.CallDirectionOutgoing
@@ -293,14 +306,15 @@ func (cli *Client) maybeEmitMediaReady(cs *callState) {
 	cli.callsLock.Unlock()
 
 	cli.dispatchEvent(&events.CallMediaReady{
-		BasicCallMeta: meta,
-		SelfLID:       self,
-		PeerLID:       peer,
-		CallKey:       callKey,
-		Relay:         relay,
-		Codec:         codec,
-		Direction:     direction,
-		Video:         video,
+		BasicCallMeta:   meta,
+		SelfLID:         self,
+		PeerLID:         peer,
+		CallKey:         callKey,
+		Relay:           relay,
+		RelayCandidates: candidates,
+		Codec:           codec,
+		Direction:       direction,
+		Video:           video,
 	})
 	cli.Log.Debugf("Call media ready, call_id: %s, codec: %s", meta.CallID, codec)
 }

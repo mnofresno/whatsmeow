@@ -20,6 +20,16 @@ import (
 )
 
 func (cli *Client) handleReceipt(ctx context.Context, node *waBinary.Node) {
+	for _, child := range node.GetChildren() {
+		if child.Tag == "accept" {
+			cli.Log.Infof(
+				"Received call accept receipt, call_id: %s, stanza_id: %s",
+				child.AttrGetter().String("call-id"),
+				node.AttrGetter().String("id"),
+			)
+			break
+		}
+	}
 	var cancelled bool
 	receipt, participants, err := cli.parseReceipt(node)
 	if err != nil {

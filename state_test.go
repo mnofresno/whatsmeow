@@ -132,15 +132,57 @@ func TestResolvePeerCallLIDAlreadyLID(t *testing.T) {
 	}
 }
 
-func TestAcceptCallArmsDeferredAccept(t *testing.T) {
+func TestAcceptCallConsumesPendingImmediately(t *testing.T) {
 	cli := &Client{calls: map[string]*callState{}, Log: waLog.Noop}
 	cli.putCall("CID", &callState{})
 	if err := cli.AcceptCall(context.Background(), "CID"); err != nil {
 		t.Fatalf("AcceptCall: %v", err)
 	}
 	cs := cli.getCall("CID")
-	if cs == nil || !cs.acceptPending {
-		t.Fatalf("acceptPending = %+v, want true", cs)
+	if cs == nil || cs.acceptPending || cs.acceptTimer != nil {
+		t.Fatalf("accept state = %+v, want immediately consumed without timer", cs)
+	}
+}
+
+func TestPendingCallAcceptFallbackConsumesPendingOnce(t *testing.T) {
+	cli := &Client{calls: map[string]*callState{}, Log: waLog.Noop}
+	peer := callStatePeerJID()
+	cs := &callState{to: peer, creator: peer, acceptPending: true}
+	cli.putCall("CID", cs)
+
+	cli.sendPendingCallAccept(context.Background(), "CID", "test")
+	if cs.acceptPending {
+		t.Fatal("acceptPending still true after fallback")
+	}
+	cli.sendPendingCallAccept(context.Background(), "CID", "test-again")
+}
+
+func TestCallAcceptMatchesCapturedWebShape(t *testing.T) {
+	cli := &Client{}
+	peer, creator := callStatePeerJID(), callStateSelfJID()
+	accept := cli.buildCallAccept("CID", peer, creator, false)
+	actions := accept.GetChildren()
+	if len(actions) != 1 || actions[0].Tag != "accept" {
+		t.Fatalf("accept action = %+v, want one accept child", actions)
+	}
+	children := actions[0].GetChildren()
+	wantTags := []string{"audio", "net", "encopt"}
+	gotTags := make([]string, len(children))
+	for i := range children {
+		gotTags[i] = children[i].Tag
+	}
+	if strings.Join(gotTags, ",") != strings.Join(wantTags, ",") {
+		t.Fatalf("accept child tags = %v, want %v", gotTags, wantTags)
+	}
+}
+
+func TestVideoCallAcceptOmitsCompanionCapability(t *testing.T) {
+	cli := &Client{}
+	accept := cli.buildCallAccept("CID", callStatePeerJID(), callStateSelfJID(), true)
+	for _, child := range accept.GetChildren()[0].GetChildren() {
+		if child.Tag == "capability" {
+			t.Fatal("video accept unexpectedly contains companion voice capability")
+		}
 	}
 }
 

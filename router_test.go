@@ -184,8 +184,8 @@ func TestAcceptInboundOfferRegistersPreacceptsAndDispatches(t *testing.T) {
 	if !bytes.Equal(cs.callKey, callKey) {
 		t.Errorf("callKey = %x, want %x", cs.callKey, callKey)
 	}
-	if cs.to != meta.From || cs.creator != meta.CallCreator {
-		t.Errorf("to/creator = %v/%v, want %v/%v", cs.to, cs.creator, meta.From, meta.CallCreator)
+	if cs.to != meta.From.ToNonAD() || cs.creator != meta.CallCreator.ToNonAD() {
+		t.Errorf("to/creator = %v/%v, want bare %v/%v", cs.to, cs.creator, meta.From.ToNonAD(), meta.CallCreator.ToNonAD())
 	}
 	if cs.outgoing {
 		t.Error("outgoing = true, want false for an inbound offer")
@@ -198,6 +198,24 @@ func TestAcceptInboundOfferRegistersPreacceptsAndDispatches(t *testing.T) {
 	}
 	if n := len(ce.filter(isCallMediaReady)); n != 0 {
 		t.Errorf("CallMediaReady dispatch count = %d, want 0 (no relay yet)", n)
+	}
+}
+
+func TestAcceptInboundOfferNormalizesDeviceJIDsForResponses(t *testing.T) {
+	cli, _, _ := routerTestClient()
+	meta := routerCallMeta()
+	meta.From.RawAgent, meta.From.Device = 1, 7
+	meta.CallCreator.RawAgent, meta.CallCreator.Device = 1, 7
+
+	cs := cli.acceptInboundOffer(
+		context.Background(),
+		&waBinary.Node{Tag: "offer"},
+		meta,
+		types.CallRemoteMeta{},
+		bytes.Repeat([]byte{0x06}, 32),
+	)
+	if cs.to != meta.From.ToNonAD() || cs.creator != meta.CallCreator.ToNonAD() {
+		t.Fatalf("response JIDs = %s/%s, want %s/%s", cs.to, cs.creator, meta.From.ToNonAD(), meta.CallCreator.ToNonAD())
 	}
 }
 
@@ -261,7 +279,7 @@ func TestCallAcceptPreservesRelayElectedPeerDevice(t *testing.T) {
 	}
 }
 
-func TestAcceptInboundOfferRetransmitPreservesAcceptPending(t *testing.T) {
+func TestAcceptInboundOfferRetransmitPreservesConsumedAccept(t *testing.T) {
 	cli, log, ce := routerTestClient()
 	meta := routerCallMeta()
 	remote := types.CallRemoteMeta{}
@@ -272,8 +290,8 @@ func TestAcceptInboundOfferRetransmitPreservesAcceptPending(t *testing.T) {
 	if err := cli.AcceptCall(context.Background(), meta.CallID); err != nil {
 		t.Fatalf("AcceptCall: %v", err)
 	}
-	if !cs.acceptPending {
-		t.Fatal("acceptPending not armed after AcceptCall")
+	if cs.acceptPending {
+		t.Fatal("acceptPending still armed after immediate AcceptCall")
 	}
 
 	second := waBinary.Node{Tag: "offer", Content: []waBinary.Node{syntheticRelayNode()}}
@@ -281,8 +299,8 @@ func TestAcceptInboundOfferRetransmitPreservesAcceptPending(t *testing.T) {
 	if cs2 != cs {
 		t.Fatal("offer retransmit replaced the callState entry, want the same pointer reused")
 	}
-	if !cs.acceptPending {
-		t.Error("acceptPending was reset by the offer retransmit, want it preserved")
+	if cs.acceptPending {
+		t.Error("offer retransmit re-armed an already consumed accept")
 	}
 	if got := cli.getCall(meta.CallID); got != cs {
 		t.Fatalf("getCall(%s) = %+v, want the original registered state", meta.CallID, got)

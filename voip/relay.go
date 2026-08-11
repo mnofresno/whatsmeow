@@ -271,6 +271,34 @@ func parseElectedRelay(node *waBinary.Node, direction types.CallDirection) *type
 	return out
 }
 
+func parseRelayCandidates(node *waBinary.Node) []types.RelayEndpoint {
+	relay := findRelay(node)
+	if relay == nil {
+		return nil
+	}
+	rd := parseRelayData(relay)
+	out := make([]types.RelayEndpoint, 0, len(rd.endpoints))
+	for i := range rd.endpoints {
+		ep := &rd.endpoints[i]
+		candidate := types.RelayEndpoint{
+			RelayID:     ep.relayID,
+			TokenID:     ep.tokenID,
+			AuthTokenID: ep.authTokenID,
+			RelayName:   ep.relayName,
+			IsFNA:       ep.isFNA,
+			Key:         bytes.Clone(rd.relayKeyASCII),
+			Token:       bytes.Clone(relayToken(rd.relayTokens, ep.tokenID)),
+			AuthToken:   bytes.Clone(relayToken(rd.relayTokens, ep.authTokenID)),
+		}
+		if len(ep.addresses) > 0 {
+			candidate.IPv4 = ep.addresses[0].ipv4
+			candidate.Port = ep.addresses[0].port
+		}
+		out = append(out, candidate)
+	}
+	return out
+}
+
 func parseRelayPeer(node *waBinary.Node) types.JID {
 	relay := findRelay(node)
 	if relay == nil {
@@ -324,6 +352,11 @@ func ParseCodec(content []byte) (types.CallCodec, error) {
 // ParseRelay resolves the media endpoint appropriate for the call direction.
 func ParseRelay(node *waBinary.Node, direction types.CallDirection) *types.RelayEndpoint {
 	return parseElectedRelay(node, direction)
+}
+
+// ParseRelayCandidates returns all relay endpoints in stanza order.
+func ParseRelayCandidates(node *waBinary.Node) []types.RelayEndpoint {
+	return parseRelayCandidates(node)
 }
 
 // ParseRelayPeer resolves the device-qualified media participant selected by peer_pid.

@@ -133,6 +133,29 @@ func TestRelayParseElectsEndpoint(t *testing.T) {
 	}
 }
 
+func TestRelayParseCandidatesPreservesAllEndpointsAndCredentials(t *testing.T) {
+	node := syntheticRelayNode()
+	node.Content = append(node.GetChildren(), waBinary.Node{
+		Tag: "te2",
+		Attrs: waBinary.Attrs{
+			"relay_id": "6", "relay_name": "gru1c03", "token_id": "1",
+			"auth_token_id": "0", "is_fna": "0",
+		},
+		Content: []byte{10, 0, 0, 2, 0x1f, 0x91},
+	})
+
+	candidates := parseRelayCandidates(&node)
+	if len(candidates) != 2 {
+		t.Fatalf("candidate count = %d, want 2", len(candidates))
+	}
+	if candidates[0].RelayID != 5 || candidates[1].RelayID != 6 {
+		t.Fatalf("candidate IDs = %d,%d, want 5,6", candidates[0].RelayID, candidates[1].RelayID)
+	}
+	if !bytes.Equal(candidates[1].Token, []byte("token-one")) || !bytes.Equal(candidates[1].AuthToken, []byte("token-zero")) {
+		t.Fatalf("candidate credentials = token:%q auth:%q", candidates[1].Token, candidates[1].AuthToken)
+	}
+}
+
 func TestRelayParseCopiesCredentials(t *testing.T) {
 	node := syntheticRelayNode()
 	ep := parseElectedRelay(&node, types.CallDirectionOutgoing)

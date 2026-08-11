@@ -76,11 +76,13 @@ type CallMediaReady struct {
 	SelfLID types.JID
 	PeerLID types.JID
 
-	CallKey   []byte
-	Relay     types.RelayEndpoint
-	Codec     types.CallCodec
-	Direction types.CallDirection
-	Video     bool
+	CallKey []byte
+	Relay   types.RelayEndpoint
+	// RelayCandidates preserves every endpoint advertised by the peer.
+	RelayCandidates []types.RelayEndpoint
+	Codec           types.CallCodec
+	Direction       types.CallDirection
+	Video           bool
 }
 
 type CallMediaStop struct {
